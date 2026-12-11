@@ -45,6 +45,7 @@ class _MemoryDb extends LocalDb {
   final List<Diagnostic> records;
   final bool configured;
   final saved = <Diagnostic>[];
+  final deletedDiagnostics = <String>{};
   int diagnosticReads = 0;
   final settings = <String, String>{};
   @override
@@ -56,10 +57,20 @@ class _MemoryDb extends LocalDb {
   Future<void> saveDiagnostic(Diagnostic d) async => saved.add(d);
   @override
   Future<List<Map<String, Object?>>> history() async =>
-      [...saved.reversed, ...records].map((d) => d.toMap()).toList();
+      [...saved.reversed, ...records]
+          .where((d) => !deletedDiagnostics.contains(d.id))
+          .map((d) => d.toMap())
+          .toList();
   @override
-  Future<Diagnostic?> diagnostic(String id) async =>
-      [...saved, ...records].where((d) => d.id == id).firstOrNull;
+  Future<Diagnostic?> diagnostic(String id) async => [
+    ...saved,
+    ...records,
+  ].where((d) => d.id == id && !deletedDiagnostics.contains(d.id)).firstOrNull;
+  @override
+  Future<void> deleteDiagnostic(String id) async {
+    deletedDiagnostics.add(id);
+  }
+
   @override
   Future<DiagnosticRead?> diagnosticRead(
     String id, {
@@ -798,6 +809,58 @@ void main() {
         db.settings['prompt'],
         isNull,
       ); // History viewing keeps the global test prompt.
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'can delete another channel history while the selected channel is running',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1440, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      const second = Upstream(
+        id: 'u2',
+        name: 'second-channel',
+        baseUrl: 'https://example.com/v1',
+        apiKey: 'key',
+        models: ['model'],
+        selectedModel: 'model',
+      );
+      final db = _MemoryDb(
+        configured: true,
+        extraUpstreams: [second],
+        records: [_record('other', upstream: 'u2')],
+      );
+      db.settings['detection_mode'] = 'single';
+      final body = StreamController<List<int>>();
+      final service = DiagnosticsService(
+        client: _TestClient(
+          (_) async => http.StreamedResponse(body.stream, 200),
+        ),
+      );
+      addTearDown(service.close);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: HarnessHome(database: db, diagnostics: service),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('开始 AI 检测'));
+      await tester.pump();
+
+      await tester.tap(find.text('second-channel').first);
+      await tester.pumpAndSettle();
+      final delete = find.byKey(const ValueKey('history-delete-other'));
+      expect(tester.widget<IconButton>(delete).onPressed, isNotNull);
+      await tester.tap(delete);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('删除'));
+      await tester.pumpAndSettle();
+
+      expect(db.deletedDiagnostics, contains('other'));
+      expect(find.byKey(const ValueKey('history-other')), findsNothing);
+      await tester.runAsync(() => body.close());
       expect(tester.takeException(), isNull);
     },
   );

@@ -181,6 +181,7 @@ class _HarnessHomeState extends State<HarnessHome> {
 
   bool get viewingHistory => viewedHistories.containsKey(selected?.id);
   bool get channelRunning => activeRuns[selected?.id]?.running == true;
+
   String testModel = '';
   String reasoningEffort = 'default';
   String detectionMode = 'agent';
@@ -1820,7 +1821,6 @@ class _HarnessHomeState extends State<HarnessHome> {
   }
 
   Future<void> _deleteHistory(Map<String, Object?> row) async {
-    if (channelRunning) return;
     final id = row['id'] as String;
     final confirmed = await showDialog<bool>(
       context: context,
@@ -2009,7 +2009,7 @@ class _HarnessHomeState extends State<HarnessHome> {
                 child: IconButton(
                   key: ValueKey('history-delete-${row['id']}'),
                   tooltip: '删除测试记录',
-                  onPressed: channelRunning ? null : () => _deleteHistory(row),
+                  onPressed: () => _deleteHistory(row),
                   icon: const Icon(Icons.delete_outline_rounded, size: 18),
                   style: IconButton.styleFrom(
                     foregroundColor: muted,
