@@ -185,11 +185,7 @@ class _HarnessHomeState extends State<HarnessHome> {
   String testModel = '';
   String reasoningEffort = 'default';
 
-  @override
-  void initState() {
-    super.initState();
-    _load();
-  }
+  late Future<void> _startup = _load();
 
   @override
   void dispose() {
@@ -709,19 +705,64 @@ class _HarnessHomeState extends State<HarnessHome> {
   @override
   Widget build(BuildContext context) => Scaffold(
     body: SafeArea(
-      child: Row(
-        children: [
-          AnimatedContainer(
-            duration: const Duration(milliseconds: 180),
-            curve: Curves.easeOut,
-            width: sidebarExpanded ? 300 : 52,
-            child: sidebarExpanded ? _sidebar() : _collapsedSidebar(),
-          ),
-          Expanded(child: _workspace()),
-        ],
+      child: FutureBuilder<void>(
+        future: _startup,
+        builder: (context, snapshot) {
+          if (snapshot.connectionState != ConnectionState.done) {
+            return const Center(child: CircularProgressIndicator());
+          }
+          if (snapshot.hasError) return _startupFailure(snapshot.error!);
+          return Row(
+            children: [
+              AnimatedContainer(
+                duration: const Duration(milliseconds: 180),
+                curve: Curves.easeOut,
+                width: sidebarExpanded ? 300 : 52,
+                child: sidebarExpanded ? _sidebar() : _collapsedSidebar(),
+              ),
+              Expanded(child: _workspace()),
+            ],
+          );
+        },
       ),
     ),
   );
+
+  Widget _startupFailure(Object error) {
+    final message = error.toString().toLowerCase();
+    final locked =
+        message.contains('could not set lock on file') ||
+        message.contains('conflicting lock') ||
+        message.contains('being used by another process');
+    return Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            locked ? '本地数据库正被占用' : '本地数据加载失败',
+            style: Theme.of(context).textTheme.titleLarge,
+          ),
+          const SizedBox(height: 8),
+          Text(
+            locked
+                ? '请退出其他正在运行的「AI质量检测」客户端，然后重新加载。'
+                : '请检查磁盘剩余空间和数据目录的读写权限，然后重新加载。',
+          ),
+          const SizedBox(height: 16),
+          FilledButton.icon(
+            onPressed: () {
+              setState(() {
+                _startup = _load();
+              });
+            },
+            icon: const Icon(Icons.refresh),
+            label: const Text('重新加载'),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _collapsedSidebar() => Container(
     decoration: const BoxDecoration(
       color: panel,

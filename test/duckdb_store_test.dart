@@ -48,6 +48,31 @@ Diagnostic record(String id, List<ResponseChunk> chunks) => Diagnostic(
 );
 
 void main() {
+  test('failed opens can retry against the original database', () async {
+    final directory = await Directory.systemTemp.createTemp('ai-duckdb-retry-');
+    final original = LocalDb(
+      supportDirectory: () async => directory,
+      libraryPath: duckdbTestLibrary,
+    );
+    addTearDown(() => directory.delete(recursive: true));
+    addTearDown(original.close);
+    await original.setSetting('prompt', 'saved-prompt');
+    await original.close();
+
+    var attempts = 0;
+    final db = LocalDb(
+      supportDirectory: () async {
+        if (++attempts == 1) throw const FileSystemException('unavailable');
+        return directory;
+      },
+      libraryPath: duckdbTestLibrary,
+    );
+    addTearDown(db.close);
+    await expectLater(db.upstreams(), throwsA(isA<FileSystemException>()));
+    expect(await db.setting('prompt'), 'saved-prompt');
+    expect(attempts, 2);
+  });
+
   test(
     'OLAP facts persist independently, range pages avoid full payload reads and reopen losslessly',
     () async {

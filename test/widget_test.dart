@@ -91,6 +91,17 @@ class _MemoryDb extends LocalDb {
   }
 }
 
+class _LockedDb extends _MemoryDb {
+  _LockedDb() : super(configured: true);
+
+  final firstRead = Completer<List<Upstream>>();
+  bool locked = true;
+
+  @override
+  Future<List<Upstream>> upstreams() =>
+      locked ? firstRead.future : super.upstreams();
+}
+
 class _HtmlAgentService extends DiagnosticsService {
   final done = Completer<StreamResult>();
 
@@ -168,6 +179,31 @@ HttpExchange _exchange({
 );
 
 void main() {
+  testWidgets('startup waits for local data and retries after a file lock', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1440, 1000));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final db = _LockedDb();
+    await tester.pumpWidget(MaterialApp(home: HarnessHome(database: db)));
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    expect(find.text('还没有上游'), findsNothing);
+
+    db.firstRead.completeError(
+      StateError('IO Error: Could not set lock on file'),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('本地数据库正被占用'), findsOneWidget);
+    expect(find.text('上游连接'), findsNothing);
+
+    db.locked = false;
+    await tester.tap(find.text('重新加载'));
+    await tester.pumpAndSettle();
+    expect(find.text('重新加载'), findsNothing);
+    expect(find.text('test'), findsWidgets);
+    expect(find.text('model'), findsWidgets);
+  });
+
   testWidgets(
     'legacy single-mode preference uses Agent and renders HTML in history',
     (tester) async {

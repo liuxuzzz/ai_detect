@@ -17,7 +17,12 @@ class LocalDb {
   final String? libraryPath;
   Future<DuckStore>? _opening;
 
-  Future<DuckStore> get _store => _opening ??= _open();
+  Future<DuckStore> get _store =>
+      _opening ??= _open().catchError((Object error, StackTrace stack) {
+        _opening = null;
+        Error.throwWithStackTrace(error, stack);
+      });
+
   Future<DuckStore> _open() async {
     final directory = await _supportDirectory();
     await directory.create(recursive: true);
