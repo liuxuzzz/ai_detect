@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'channel_proxy.dart';
+import 'model_reasoning.dart';
 
 class Upstream {
   const Upstream({
@@ -13,16 +14,40 @@ class Upstream {
     this.selectedModel = '',
     this.reasoningModels = const <String>{},
     this.reasoningConfigured = false,
+    this.reasoningLevels = const {},
   });
   final String id, name, baseUrl, apiKey, note, selectedModel;
   final List<String> models;
 
-  /// Models for which the operator explicitly enabled reasoning controls.
-  /// An empty set is kept compatible with older in-memory records and means
-  /// known reasoning models use their provider defaults.
   final Set<String> reasoningModels;
   final bool reasoningConfigured;
+
+  /// A missing model uses the provider recommendations.
+  final Map<String, List<String>> reasoningLevels;
   final ChannelProxy proxy;
+
+  bool reasoningEnabled(String model) {
+    // Older versions allowed free-form input on unrecognised models even
+    // when the provider-specific switch was absent.
+    return !reasoningConfigured ||
+        reasoningModels.contains(model) ||
+        (!hasKnownReasoningFormat(model) &&
+            !reasoningLevels.containsKey(model));
+  }
+
+  List<ReasoningOption> reasoningOptions(String model) =>
+      reasoningOptionsForModel(model, levels: reasoningLevels[model]);
+
+  String resolveReasoning(String model, [String? saved]) {
+    if (!reasoningEnabled(model)) return 'default';
+    final value = saved?.trim() ?? '';
+    final levels = reasoningLevels[model];
+    if (value.isNotEmpty && (levels == null || levels.contains(value))) {
+      return value;
+    }
+    return (levels ?? recommendedReasoningLevels(model)).first;
+  }
+
   Upstream copyWith({
     String? selectedModel,
     List<String>? models,
@@ -30,6 +55,7 @@ class Upstream {
     ChannelProxy? proxy,
     Set<String>? reasoningModels,
     bool? reasoningConfigured,
+    Map<String, List<String>>? reasoningLevels,
   }) => Upstream(
     id: id,
     name: name,
@@ -41,6 +67,7 @@ class Upstream {
     selectedModel: selectedModel ?? this.selectedModel,
     reasoningModels: reasoningModels ?? this.reasoningModels,
     reasoningConfigured: reasoningConfigured ?? this.reasoningConfigured,
+    reasoningLevels: reasoningLevels ?? this.reasoningLevels,
   );
   factory Upstream.fromMap(Map<String, Object?> m) => Upstream(
     id: m['id'] as String,
@@ -55,6 +82,7 @@ class Upstream {
     models: List<String>.from(jsonDecode((m['models'] as String?) ?? '[]')),
     reasoningModels: _decodeReasoningModels(m['reasoning_models']),
     reasoningConfigured: (m['reasoning_configured'] as bool?) ?? false,
+    reasoningLevels: _decodeReasoningLevels(m['reasoning_levels']),
   );
   Map<String, Object?> toMap() => {
     'id': id,
@@ -65,9 +93,25 @@ class Upstream {
     'models': jsonEncode(models),
     'reasoning_models': jsonEncode(reasoningModels.toList()),
     'reasoning_configured': reasoningConfigured,
+    'reasoning_levels': jsonEncode(reasoningLevels),
     'selected_model': selectedModel,
     'note': note,
   };
+
+  static Map<String, List<String>> _decodeReasoningLevels(Object? value) {
+    if (value == null) return {};
+    final decoded = jsonDecode(value as String) as Map<String, dynamic>;
+    final result = <String, List<String>>{};
+    for (final entry in decoded.entries) {
+      final levels = (entry.value as List)
+          .cast<String>()
+          .map((id) => id.trim())
+          .where((id) => id.isNotEmpty)
+          .toSet();
+      if (levels.isNotEmpty) result[entry.key] = levels.toList();
+    }
+    return result;
+  }
 
   static Set<String> _decodeReasoningModels(Object? value) {
     if (value is String && value.trim().isNotEmpty) {

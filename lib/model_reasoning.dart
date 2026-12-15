@@ -1,7 +1,6 @@
 /// Reasoning controls understood by common OpenAI-compatible upstreams.
 ///
-/// Unknown model ids deliberately have only the default option. That avoids
-/// sending vendor-specific fields to an endpoint that may reject them.
+/// Channel-specific lists can override these recommendations.
 class ReasoningOption {
   const ReasoningOption(this.id, this.label);
   final String id;
@@ -55,57 +54,40 @@ ReasoningVendor reasoningVendorForModel(String model) {
   return ReasoningVendor.unknown;
 }
 
-List<ReasoningOption> reasoningOptionsForModel(String model) {
-  const defaults = [ReasoningOption('default', '默认 (default)')];
-  final vendor = reasoningVendorForModel(model);
-  if (vendor == ReasoningVendor.unknown) return defaults;
-  // OpenAI-compatible reasoning_effort is deliberately model-version
-  // agnostic. Relays frequently rename models (and private models may use a
-  // GPT-like id), so a client should expose the standard effort scale rather
-  // than baking a special case for one model generation.
-  if (vendor == ReasoningVendor.openAi) {
-    return const [
-      ReasoningOption('low', '轻度 (low)'),
-      ReasoningOption('medium', '中 (medium)'),
-      ReasoningOption('high', '高 (high)'),
-      ReasoningOption('xhigh', '极高 (xhigh)'),
-      ReasoningOption('max', '最大 (max)'),
-    ];
-  }
-  if (vendor == ReasoningVendor.claude || vendor == ReasoningVendor.gemini) {
-    return const [
-      ReasoningOption('default', '默认 (default)'),
-      ReasoningOption('low', '低 (low)'),
-      ReasoningOption('medium', '中 (medium)'),
-      ReasoningOption('high', '高 (high)'),
-    ];
-  }
-  if (vendor == ReasoningVendor.grok) {
-    return const [
-      ReasoningOption('default', '默认 (default)'),
-      ReasoningOption('minimal', '极低 (minimal)'),
-      ReasoningOption('low', '低 (low)'),
-      ReasoningOption('medium', '中 (medium)'),
-      ReasoningOption('high', '高 (high)'),
-    ];
-  }
-  return [
-    const ReasoningOption('default', '默认 (default)'),
-    const ReasoningOption('low', '低 (low)'),
-    const ReasoningOption('medium', '中 (medium)'),
-    const ReasoningOption('high', '高 (high)'),
-    if (vendor == ReasoningVendor.deepSeek)
-      const ReasoningOption('max', '最大 (max)'),
-  ];
-}
+const reasoningLabels = {
+  'default': '默认 (default)',
+  'minimal': '极低 (minimal)',
+  'low': '低 (low)',
+  'medium': '中 (medium)',
+  'high': '高 (high)',
+  'xhigh': '极高 (xhigh)',
+  'max': '最大 (max)',
+};
 
-String reasoningLabel(String model, String id) =>
-    reasoningOptionsForModel(model)
-        .firstWhere(
-          (option) => option.id == id,
-          orElse: () => ReasoningOption(id, '自定义 ($id)'),
-        )
-        .label;
+List<String> recommendedReasoningLevels(
+  String model,
+) => switch (reasoningVendorForModel(model)) {
+  ReasoningVendor.unknown => const ['default'],
+  ReasoningVendor.openAi => const ['low', 'medium', 'high', 'xhigh', 'max'],
+  ReasoningVendor.grok => const ['default', 'minimal', 'low', 'medium', 'high'],
+  ReasoningVendor.deepSeek => const ['default', 'low', 'medium', 'high', 'max'],
+  _ => const ['default', 'low', 'medium', 'high'],
+};
+
+List<ReasoningOption> reasoningOptionsForModel(
+  String model, {
+  List<String>? levels,
+}) => [
+  for (final id in levels ?? recommendedReasoningLevels(model))
+    ReasoningOption(id, reasoningLabel(model, id)),
+];
+
+String reasoningLabel(String model, String id) {
+  if (id == 'low' && reasoningVendorForModel(model) == ReasoningVendor.openAi) {
+    return '轻度 (low)';
+  }
+  return reasoningLabels[id] ?? '自定义 ($id)';
+}
 
 bool hasKnownReasoningFormat(String model) =>
     reasoningVendorForModel(model) != ReasoningVendor.unknown;

@@ -25,6 +25,9 @@ void main() {
         baseUrl: 'https://example.com',
         apiKey: 'secret',
         models: ['m'],
+        reasoningLevels: {
+          'm': ['vendor-deep', 'max'],
+        },
         proxy: ChannelProxy(type: 'socks5', host: 'localhost', port: 1081),
       );
       await db.saveUpstream(up);
@@ -91,6 +94,10 @@ void main() {
       await db.importBackup(source);
       expect(await db.setting('retry_count'), '4');
       expect(await db.upstreams(), hasLength(2));
+      final channel = (await db.upstreams()).firstWhere((u) => u.id == 'u');
+      expect(channel.reasoningLevels, up.reasoningLevels);
+      expect(channel.resolveReasoning('m', 'removed'), 'vendor-deep');
+      expect(channel.resolveReasoning('m', 'max'), 'max');
       final restored = (await db.diagnostic('d'))!;
       expect(restored.toMap(), record.toMap());
       final beforeFiles = await directory

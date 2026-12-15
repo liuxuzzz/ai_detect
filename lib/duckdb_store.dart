@@ -835,6 +835,7 @@ const _schema = [
   "ALTER TABLE upstreams ADD COLUMN IF NOT EXISTS proxy_type VARCHAR DEFAULT 'none'",
   "ALTER TABLE upstreams ADD COLUMN IF NOT EXISTS proxy_host VARCHAR DEFAULT '127.0.0.1'",
   'ALTER TABLE upstreams ADD COLUMN IF NOT EXISTS proxy_port INTEGER DEFAULT 7890',
+  'ALTER TABLE upstreams ADD COLUMN IF NOT EXISTS reasoning_levels VARCHAR',
   'CREATE TABLE IF NOT EXISTS upstream_models (upstream_id VARCHAR, ordinal INTEGER, model VARCHAR, reasoning_enabled BOOLEAN DEFAULT TRUE)',
   'ALTER TABLE upstream_models ADD COLUMN IF NOT EXISTS reasoning_enabled BOOLEAN DEFAULT TRUE',
   'CREATE TABLE IF NOT EXISTS prompts (id VARCHAR PRIMARY KEY, name VARCHAR NOT NULL, content VARCHAR NOT NULL)',

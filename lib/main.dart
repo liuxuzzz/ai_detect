@@ -17,6 +17,7 @@ import 'formatters.dart';
 import 'throughput_chart.dart';
 import 'model_reasoning.dart';
 import 'model_selection_dialog.dart';
+import 'channel_model_dialog.dart';
 import 'diagnostic_report.dart';
 import 'channel_proxy.dart';
 import 'cloud_client.dart';
@@ -57,11 +58,10 @@ BoxDecoration _dropdownBox({bool disabled = false}) => BoxDecoration(
 );
 
 class _RunState {
-  _RunState(this.upstreamId, this.cancellation, this.detectionMode);
+  _RunState(this.upstreamId, this.cancellation);
 
   final String upstreamId;
   final DiagnosticCancellation cancellation;
-  final String detectionMode;
   bool running = true;
   String output = '';
   String status = '连接上游…';
@@ -184,16 +184,6 @@ class _HarnessHomeState extends State<HarnessHome> {
 
   String testModel = '';
   String reasoningEffort = 'default';
-  String detectionMode = 'agent';
-  late final customReasoning = TextEditingController();
-
-  bool _reasoningEnabledFor(Upstream upstream, String model) {
-    if (!hasKnownReasoningFormat(model)) return false;
-    // Empty is the legacy value used by older in-memory/test records. Saved
-    // DuckDB records contain an explicit set for each model.
-    if (!upstream.reasoningConfigured) return true;
-    return upstream.reasoningModels.contains(model);
-  }
 
   @override
   void initState() {
@@ -211,7 +201,6 @@ class _HarnessHomeState extends State<HarnessHome> {
     outputRevision.dispose();
     selectedAttempt.dispose();
     exchangeDetails.dispose();
-    customReasoning.dispose();
     if (widget.diagnostics == null) diagnostics.close();
     if (widget.database == null) unawaited(db.close());
     super.dispose();
@@ -261,7 +250,6 @@ class _HarnessHomeState extends State<HarnessHome> {
     final h = await db.history();
     final rateSummary = await db.rates();
     final saved = await db.setting('prompt');
-    final savedMode = await db.setting('detection_mode');
     final loadedSettings = await HarnessSettings.load(db);
     final groupedHistory = _groupHistory(h);
     final nextSelected =
@@ -284,20 +272,12 @@ class _HarnessHomeState extends State<HarnessHome> {
       rates = rateSummary;
       selected = nextSelected;
       testModel = nextModel;
-      final available = reasoningOptionsForModel(nextModel);
-      reasoningEffort = savedReasoning?.trim().isNotEmpty == true
-          ? savedReasoning!.trim()
-          : available.first.id;
-      customReasoning.text =
-          nextSelected != null && _reasoningEnabledFor(nextSelected, nextModel)
-          ? ''
-          : reasoningEffort == 'default'
-          ? ''
-          : reasoningEffort;
+      reasoningEffort =
+          nextSelected?.resolveReasoning(nextModel, savedReasoning) ??
+          'default';
       selectedPrompt =
           ps.where((e) => e.id == saved).firstOrNull ??
           (ps.isEmpty ? null : ps.first);
-      detectionMode = savedMode == 'single' ? 'single' : 'agent';
     });
   }
 
@@ -318,13 +298,11 @@ class _HarnessHomeState extends State<HarnessHome> {
       builder: (_) => UpstreamDialog(initial: u, id: uuid.v4()),
     );
     if (result != null) {
+      await db.saveUpstream(result);
+      if (!mounted) return;
       if (selected?.id == result.id) {
         testModel = result.selectedModel;
-        reasoningEffort = _reasoningEnabledFor(result, testModel)
-            ? reasoningOptionsForModel(testModel).first.id
-            : 'default';
       }
-      await db.saveUpstream(result);
       await _load();
     }
   }
@@ -356,11 +334,10 @@ class _HarnessHomeState extends State<HarnessHome> {
     final upstream = selected!;
     if (activeRuns[upstream.id]?.running == true) return;
     final model = testModel.trim().isEmpty ? upstream.selectedModel : testModel;
-    final runReasoningEffort =
-        !hasKnownReasoningFormat(model) || _reasoningEnabledFor(upstream, model)
-        ? reasoningEffort
-        : 'default';
-    final runDetectionMode = detectionMode;
+    final runReasoningEffort = upstream.resolveReasoning(
+      model,
+      reasoningEffort,
+    );
     final runUpstream = upstream.copyWith(selectedModel: model);
     final prompt = selectedPrompt!;
     final config = settings;
@@ -389,8 +366,7 @@ class _HarnessHomeState extends State<HarnessHome> {
     final cancellation = DiagnosticCancellation();
     activeCancellation = cancellation;
     final started = DateTime.now();
-    final run = _RunState(upstream.id, cancellation, runDetectionMode)
-      ..startedAt = started;
+    final run = _RunState(upstream.id, cancellation)..startedAt = started;
     activeRuns[upstream.id] = run;
     final exchanges = <HttpExchange>[];
     run.exchanges = exchanges;
@@ -538,20 +514,12 @@ class _HarnessHomeState extends State<HarnessHome> {
         }
 
         void onExchange(HttpExchange exchange) {
-          if (runDetectionMode == 'agent') {
-            // Each Agent turn is a separate HTTP request. Preserve every
-            // request/response pair so the diagnostic tab can inspect the
-            // complete tool loop and retries.
-            if (exchanges.isNotEmpty &&
-                exchanges.last.startedAt == exchange.startedAt) {
-              exchanges[exchanges.length - 1] = exchange;
-            } else {
-              exchanges.add(exchange);
-            }
-          } else if (exchanges.length < attempt) {
-            exchanges.add(exchange);
+          // Each Agent turn publishes updates to its own HTTP exchange.
+          if (exchanges.isNotEmpty &&
+              exchanges.last.startedAt == exchange.startedAt) {
+            exchanges[exchanges.length - 1] = exchange;
           } else {
-            exchanges[attempt - 1] = exchange;
+            exchanges.add(exchange);
           }
           run.exchanges = exchanges;
           if (mounted &&
@@ -566,45 +534,32 @@ class _HarnessHomeState extends State<HarnessHome> {
         void onText(String text) =>
             activity(ModelActivity(kind: 'output', content: text), attempt);
         void onActivity(ModelActivity event) => activity(event, attempt);
-        final result = runDetectionMode == 'agent'
-            ? await diagnostics.agent(
-                upstream: runUpstream,
-                prompt: prompt,
-                runtime: AgentToolRuntime(htmlWorkspace),
-                onTcpConnected: onTcpConnected,
-                onText: onText,
-                onHtml: (html) {
-                  // Keep the generated page in its artifact activity, separate
-                  // from the original assistant reply and token metrics.
-                  activity(
-                    ModelActivity(
-                      kind: 'html_artifact',
-                      id: 'html-preview',
-                      content: html,
-                    ),
-                    attempt,
-                  );
-                  flushActivities();
-                },
-                onActivity: onActivity,
-                cancellation: cancellation,
-                onExchange: onExchange,
-                connectionTimeout: Duration(seconds: config.connectionTimeout),
-                idleTimeout: Duration(seconds: config.idleTimeout),
-                reasoningEffort: runReasoningEffort,
-              )
-            : await diagnostics.stream(
-                upstream: runUpstream,
-                prompt: prompt,
-                onTcpConnected: onTcpConnected,
-                onText: onText,
-                onActivity: onActivity,
-                cancellation: cancellation,
-                onExchange: onExchange,
-                connectionTimeout: Duration(seconds: config.connectionTimeout),
-                idleTimeout: Duration(seconds: config.idleTimeout),
-                reasoningEffort: runReasoningEffort,
-              );
+        final result = await diagnostics.agent(
+          upstream: runUpstream,
+          prompt: prompt,
+          runtime: AgentToolRuntime(htmlWorkspace),
+          onTcpConnected: onTcpConnected,
+          onText: onText,
+          onHtml: (html) {
+            // Keep the generated page in its artifact activity, separate
+            // from the original assistant reply and token metrics.
+            activity(
+              ModelActivity(
+                kind: 'html_artifact',
+                id: 'html-preview',
+                content: html,
+              ),
+              attempt,
+            );
+            flushActivities();
+          },
+          onActivity: onActivity,
+          cancellation: cancellation,
+          onExchange: onExchange,
+          connectionTimeout: Duration(seconds: config.connectionTimeout),
+          idleTimeout: Duration(seconds: config.idleTimeout),
+          reasoningEffort: runReasoningEffort,
+        );
         cancellation.throwIfCancelled();
         receivedResult = true;
         run.output = outputBuffer.toString();
@@ -690,7 +645,7 @@ class _HarnessHomeState extends State<HarnessHome> {
       cacheWriteTokens: cacheWrite,
       points: run.points,
       streamMode: true,
-      detectionMode: runDetectionMode,
+      detectionMode: 'agent',
       retries: retries,
       error: error,
       exchanges: List.unmodifiable(exchanges),
@@ -1186,50 +1141,12 @@ class _HarnessHomeState extends State<HarnessHome> {
         ? [if (testModel.isNotEmpty) testModel]
         : selected!.models;
     final modelValue = models.contains(testModel) ? testModel : null;
-    final options = reasoningOptionsForModel(testModel);
-    final known = _reasoningEnabledFor(selected!, testModel);
+    final options = selected!.reasoningOptions(testModel);
     return Wrap(
       spacing: 10,
       runSpacing: 6,
       crossAxisAlignment: WrapCrossAlignment.center,
       children: [
-        const Text('检测模式', style: TextStyle(color: muted, fontSize: 11)),
-        Container(
-          height: 38,
-          padding: const EdgeInsets.symmetric(horizontal: 10),
-          decoration: _dropdownBox(disabled: channelRunning),
-          child: DropdownButtonHideUnderline(
-            child: DropdownButton<String>(
-              value: detectionMode,
-              isDense: true,
-              borderRadius: BorderRadius.circular(12),
-              dropdownColor: panel,
-              icon: const Icon(
-                Icons.expand_more_rounded,
-                size: 18,
-                color: teal,
-              ),
-              items: const [
-                DropdownMenuItem(
-                  value: 'agent',
-                  child: Text('Agent 工作流', style: TextStyle(fontSize: 12)),
-                ),
-                DropdownMenuItem(
-                  value: 'single',
-                  child: Text('单轮流式', style: TextStyle(fontSize: 12)),
-                ),
-              ],
-              onChanged: channelRunning
-                  ? null
-                  : (value) async {
-                      if (value == null) return;
-                      await db.setSetting('detection_mode', value);
-                      if (mounted) setState(() => detectionMode = value);
-                    },
-            ),
-          ),
-        ),
-        const SizedBox(width: 4),
         const Text('测试模型', style: TextStyle(color: muted, fontSize: 11)),
         if (models.length > 1)
           SizedBox(
@@ -1272,9 +1189,9 @@ class _HarnessHomeState extends State<HarnessHome> {
             style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
           ),
         const Text('推理强度', style: TextStyle(color: muted, fontSize: 11)),
-        if (known)
+        if (selected!.reasoningEnabled(testModel))
           _reasoningPicker(options, reasoningEffort)
-        else if (hasKnownReasoningFormat(testModel))
+        else
           Container(
             height: 38,
             padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -1283,20 +1200,6 @@ class _HarnessHomeState extends State<HarnessHome> {
             child: const Text(
               '未启用推理',
               style: TextStyle(color: muted, fontSize: 12),
-            ),
-          )
-        else
-          SizedBox(
-            width: 190,
-            child: TextField(
-              controller: customReasoning,
-              enabled: !channelRunning,
-              onChanged: _setCustomReasoning,
-              decoration: const InputDecoration(
-                isDense: true,
-                labelText: '自定义参数值',
-                hintText: 'reasoning_effort',
-              ),
             ),
           ),
       ],
@@ -1307,7 +1210,7 @@ class _HarnessHomeState extends State<HarnessHome> {
     List<ReasoningOption> options,
     String selectedValue,
   ) => PopupMenuButton<String>(
-    enabled: !channelRunning && options.length > 1,
+    enabled: !channelRunning,
     tooltip: '选择推理强度',
     position: PopupMenuPosition.under,
     elevation: 8,
@@ -1343,7 +1246,8 @@ class _HarnessHomeState extends State<HarnessHome> {
             ],
           ),
         ),
-      const PopupMenuItem(value: '__custom__', child: Text('自定义…')),
+      if (!selected!.reasoningLevels.containsKey(testModel))
+        const PopupMenuItem(value: '__custom__', child: Text('自定义…')),
     ],
     child: Container(
       width: 190,
@@ -1651,10 +1555,7 @@ class _HarnessHomeState extends State<HarnessHome> {
     setState(() {
       selected = upstream;
       testModel = upstream.selectedModel;
-      reasoningEffort = _reasoningEnabledFor(upstream, testModel)
-          ? reasoningOptionsForModel(testModel).first.id
-          : 'default';
-      customReasoning.text = '';
+      reasoningEffort = upstream.resolveReasoning(testModel);
       expandedChannelId = upstream.id;
       loadingHistoryId = null;
       selectedAttempt.value = 0;
@@ -1689,29 +1590,21 @@ class _HarnessHomeState extends State<HarnessHome> {
         ? null
         : await db.setting('reasoning:$upstreamId:$model');
     if (!mounted || selected?.id != upstreamId || testModel != model) return;
-    final options = reasoningOptionsForModel(model);
-    final chosen = saved?.trim().isNotEmpty == true
-        ? saved!.trim()
-        : options.first.id;
-    setState(() {
-      reasoningEffort = chosen;
-      customReasoning.text = chosen == 'default' ? '' : chosen;
-    });
+    setState(() => reasoningEffort = selected!.resolveReasoning(model, saved));
   }
 
   void _selectTestModel(String model) {
-    final options = reasoningOptionsForModel(model);
-    final enabled = selected != null && _reasoningEnabledFor(selected!, model);
+    final upstream = selected!;
     setState(() {
       testModel = model;
-      reasoningEffort = enabled ? options.first.id : 'default';
-      customReasoning.text = '';
+      reasoningEffort = upstream.resolveReasoning(model);
     });
-    if (selected != null) _restoreReasoning(selected!.id, model);
+    _restoreReasoning(upstream.id, model);
   }
 
   Future<void> _selectReasoning(String value) async {
-    if (value == '__custom__') {
+    if (value == '__custom__' &&
+        !selected!.reasoningLevels.containsKey(testModel)) {
       var draft = reasoningEffort == 'default' ? '' : reasoningEffort;
       final custom = await showDialog<String>(
         context: context,
@@ -1751,13 +1644,6 @@ class _HarnessHomeState extends State<HarnessHome> {
     setState(() => reasoningEffort = value);
     if (selected != null && testModel.isNotEmpty) {
       await db.setSetting('reasoning:${selected!.id}:$testModel', value);
-    }
-  }
-
-  void _setCustomReasoning(String value) {
-    setState(() => reasoningEffort = value);
-    if (selected != null && testModel.isNotEmpty) {
-      unawaited(db.setSetting('reasoning:${selected!.id}:$testModel', value));
     }
   }
 
@@ -2218,10 +2104,6 @@ class _UpstreamDialogState extends State<UpstreamDialog> {
   late final url = TextEditingController(text: widget.initial?.baseUrl ?? '');
   late final key = TextEditingController(text: widget.initial?.apiKey ?? '');
   late final note = TextEditingController(text: widget.initial?.note ?? '');
-  late final manualModel = TextEditingController(
-    text: widget.initial?.selectedModel ?? '',
-  );
-  late final newModel = TextEditingController();
   late final proxyHost = TextEditingController(
     text: widget.initial?.proxy.host ?? '127.0.0.1',
   );
@@ -2235,9 +2117,8 @@ class _UpstreamDialogState extends State<UpstreamDialog> {
     host: proxyHost.text.trim(),
     port: int.tryParse(proxyPort.text.trim()) ?? 0,
   );
-  List<String> models = [];
-  Set<String> reasoningModels = <String>{};
-  bool reasoningConfigured = false;
+  final entries = <String, ChannelModel>{};
+  List<String> get models => entries.keys.toList();
   String model = '';
   bool loading = false;
   String? modelError;
@@ -2249,10 +2130,19 @@ class _UpstreamDialogState extends State<UpstreamDialog> {
   @override
   void initState() {
     super.initState();
-    models = widget.initial?.models ?? [];
-    reasoningModels = widget.initial?.reasoningModels.toSet() ?? <String>{};
-    reasoningConfigured = widget.initial?.reasoningConfigured ?? false;
-    model = widget.initial?.selectedModel ?? '';
+    final initial = widget.initial;
+    if (initial == null) return;
+    for (final id in {...initial.models, initial.selectedModel}) {
+      if (id.isEmpty) continue;
+      entries[id] = (
+        id: id,
+        enabled: initial.reasoningEnabled(id),
+        levels: initial.reasoningLevels[id],
+      );
+    }
+    model = initial.selectedModel.isEmpty
+        ? entries.keys.firstOrNull ?? ''
+        : initial.selectedModel;
   }
 
   @override
@@ -2261,35 +2151,31 @@ class _UpstreamDialogState extends State<UpstreamDialog> {
     url.dispose();
     key.dispose();
     note.dispose();
-    manualModel.dispose();
-    newModel.dispose();
     proxyHost.dispose();
     proxyPort.dispose();
     super.dispose();
   }
 
-  void addModel(String value) {
-    final added = value.trim();
-    if (added.isEmpty) return;
+  Future<void> editModel([ChannelModel? entry]) async {
+    final result = await showDialog<ChannelModel>(
+      context: context,
+      builder: (_) => ChannelModelDialog(models: models, initial: entry),
+    );
+    if (!mounted || result == null) return;
     setState(() {
-      if (!models.contains(added)) models = [...models, added];
-      reasoningConfigured = true;
-      if (hasKnownReasoningFormat(added)) reasoningModels.add(added);
-      model = added;
-      manualModel.text = added;
-      newModel.clear();
+      if (entry != null && entry.id != result.id) entries.remove(entry.id);
+      entries[result.id] = result;
+      if (model.isEmpty || model == entry?.id) model = result.id;
       validationError = null;
+      testMessage = null;
     });
   }
 
-  void removeModel(String value) {
+  void removeModel(String id) {
     setState(() {
-      models = models.where((entry) => entry != value).toList();
-      reasoningModels.remove(value);
-      if (model == value) {
-        model = models.firstOrNull ?? '';
-        manualModel.text = model;
-      }
+      entries.remove(id);
+      if (model == id) model = entries.keys.firstOrNull ?? '';
+      testMessage = null;
     });
   }
 
@@ -2315,30 +2201,19 @@ class _UpstreamDialogState extends State<UpstreamDialog> {
         ),
       );
       if (!mounted) return;
-      final existing = {
-        ...models,
-        if (model.trim().isNotEmpty) model.trim(),
-      }.toList();
       final selected = await showDialog<List<String>>(
         context: context,
-        builder: (_) =>
-            ModelSelectionDialog(models: fetched, selected: existing),
+        builder: (_) => ModelSelectionDialog(models: fetched, selected: models),
       );
       if (!mounted || selected == null) return;
-      if (!reasoningConfigured) {
-        reasoningModels.addAll(existing.where(hasKnownReasoningFormat));
+      final retained = selected.toSet();
+      entries.removeWhere((id, _) => !retained.contains(id));
+      for (final id in selected) {
+        entries.putIfAbsent(id, () => (id: id, enabled: true, levels: null));
       }
-      reasoningModels = {
-        ...reasoningModels.where(selected.contains),
-        ...selected.where(
-          (entry) =>
-              !existing.contains(entry) && hasKnownReasoningFormat(entry),
-        ),
-      };
-      reasoningConfigured = true;
-      models = selected;
-      model = models.contains(model) ? model : models.first;
-      manualModel.text = model;
+      if (!entries.containsKey(model)) model = entries.keys.firstOrNull ?? '';
+      validationError = null;
+      testMessage = null;
     } catch (error) {
       modelError = _friendlyNetworkError(error);
     } finally {
@@ -2379,6 +2254,48 @@ class _UpstreamDialogState extends State<UpstreamDialog> {
       service.close();
     }
     if (mounted) setState(() => testing = false);
+  }
+
+  Widget _modelRow(ChannelModel entry) {
+    final levels = entry.levels ?? recommendedReasoningLevels(entry.id);
+    final enabled = !loading && !testing;
+    return Row(
+      children: [
+        Radio<String>(value: entry.id, enabled: enabled),
+        Expanded(
+          child: InkWell(
+            onTap: enabled ? () => editModel(entry) : null,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(entry.id, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  Text(
+                    entry.enabled ? levels.join(' · ') : '未启用推理',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 12, color: muted),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        IconButton(
+          key: ValueKey('edit-model-${entry.id}'),
+          tooltip: '编辑模型和推理等级',
+          onPressed: enabled ? () => editModel(entry) : null,
+          icon: const Icon(Icons.edit_outlined, size: 18),
+        ),
+        IconButton(
+          key: ValueKey('remove-model-${entry.id}'),
+          tooltip: '删除模型',
+          onPressed: enabled ? () => removeModel(entry.id) : null,
+          icon: const Icon(Icons.delete_outline, size: 18),
+        ),
+      ],
+    );
   }
 
   String _friendlyNetworkError(Object error) {
@@ -2468,54 +2385,33 @@ class _UpstreamDialogState extends State<UpstreamDialog> {
               decoration: const InputDecoration(labelText: 'API Key'),
             ),
             const SizedBox(height: 12),
-            Row(
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                Expanded(
-                  child: models.isEmpty
-                      ? TextField(
-                          controller: manualModel,
-                          onChanged: (value) => model = value,
-                          decoration: const InputDecoration(labelText: '模型 ID'),
-                        )
-                      : DropdownButtonFormField<String>(
-                          initialValue: models.contains(model) ? model : null,
-                          menuMaxHeight: 320,
-                          dropdownColor: panel,
-                          borderRadius: BorderRadius.all(Radius.circular(12)),
-                          icon: const Icon(
-                            Icons.expand_more_rounded,
-                            color: teal,
-                          ),
-                          items: models
-                              .map(
-                                (e) =>
-                                    DropdownMenuItem(value: e, child: Text(e)),
-                              )
-                              .toList(),
-                          onChanged: (value) =>
-                              setState(() => model = value ?? ''),
-                          decoration: _dropdownDecoration('保存的模型'),
-                        ),
+                OutlinedButton.icon(
+                  onPressed: loading || testing ? null : () => editModel(),
+                  icon: const Icon(Icons.add, size: 16),
+                  label: const Text('添加模型'),
                 ),
-                const SizedBox(width: 8),
-                IconButton(
-                  onPressed: loading ? null : fetchModels,
-                  tooltip: '获取模型列表',
+                OutlinedButton.icon(
+                  onPressed: loading || testing ? null : fetchModels,
                   icon: loading
-                      ? const SizedBox(
-                          width: 18,
-                          height: 18,
+                      ? const SizedBox.square(
+                          dimension: 16,
                           child: CircularProgressIndicator(strokeWidth: 2),
                         )
-                      : const Icon(Icons.sync),
+                      : const Icon(Icons.sync, size: 16),
+                  label: const Text('获取模型列表'),
                 ),
-                const SizedBox(width: 4),
                 OutlinedButton.icon(
-                  onPressed: testing ? null : testConnection,
+                  onPressed: loading || testing || model.isEmpty
+                      ? null
+                      : testConnection,
                   icon: testing
-                      ? const SizedBox(
-                          width: 14,
-                          height: 14,
+                      ? const SizedBox.square(
+                          dimension: 16,
                           child: CircularProgressIndicator(strokeWidth: 2),
                         )
                       : const Icon(Icons.play_circle_outline, size: 16),
@@ -2523,109 +2419,31 @@ class _UpstreamDialogState extends State<UpstreamDialog> {
                 ),
               ],
             ),
-            if (models.isNotEmpty) ...[
-              const SizedBox(height: 8),
+            if (entries.isNotEmpty) ...[
+              const SizedBox(height: 12),
               const Align(
                 alignment: Alignment.centerLeft,
                 child: Text(
-                  '模型列表 · 推理强度开关',
-                  style: TextStyle(color: muted, fontSize: 11),
+                  '默认模型与推理等级',
+                  style: TextStyle(color: muted, fontSize: 12),
                 ),
               ),
-              const SizedBox(height: 5),
-              Align(
-                alignment: Alignment.centerLeft,
-                child: Wrap(
-                  spacing: 6,
-                  runSpacing: 4,
-                  children: models
-                      .map(
-                        (entry) => Container(
-                          height: 38,
-                          padding: const EdgeInsets.only(left: 10, right: 3),
-                          decoration: BoxDecoration(
-                            color: entry == model
-                                ? const Color(0xffe3f3ef)
-                                : panel2,
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(
-                              color: entry == model ? teal : line,
-                            ),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              InkWell(
-                                borderRadius: BorderRadius.circular(7),
-                                onTap: () => setState(() => model = entry),
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(
-                                    vertical: 8,
-                                  ),
-                                  child: Text(
-                                    entry,
-                                    style: const TextStyle(fontSize: 12),
-                                  ),
-                                ),
-                              ),
-                              if (hasKnownReasoningFormat(entry))
-                                Tooltip(
-                                  message: reasoningModels.contains(entry)
-                                      ? '已启用推理强度'
-                                      : '启用推理强度',
-                                  child: Switch.adaptive(
-                                    value: reasoningModels.contains(entry),
-                                    onChanged: (enabled) => setState(() {
-                                      reasoningConfigured = true;
-                                      if (enabled) {
-                                        reasoningModels.add(entry);
-                                      } else {
-                                        reasoningModels.remove(entry);
-                                      }
-                                    }),
-                                  ),
-                                ),
-                              if (models.length > 1)
-                                IconButton(
-                                  visualDensity: VisualDensity.compact,
-                                  padding: EdgeInsets.zero,
-                                  tooltip: '删除模型',
-                                  onPressed: () => removeModel(entry),
-                                  icon: const Icon(Icons.close, size: 16),
-                                ),
-                            ],
-                          ),
-                        ),
-                      )
-                      .toList(),
+              RadioGroup<String>(
+                groupValue: model,
+                onChanged: (value) {
+                  if (value == null) return;
+                  setState(() {
+                    model = value;
+                    testMessage = null;
+                  });
+                },
+                child: Column(
+                  children: [
+                    for (final entry in entries.values) _modelRow(entry),
+                  ],
                 ),
               ),
-              const SizedBox(height: 8),
-              Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: newModel,
-                      onSubmitted: addModel,
-                      decoration: const InputDecoration(labelText: '添加模型 ID'),
-                    ),
-                  ),
-                  IconButton(
-                    tooltip: '添加模型',
-                    onPressed: () => addModel(newModel.text),
-                    icon: const Icon(Icons.add_circle_outline),
-                  ),
-                ],
-              ),
-            ] else
-              Align(
-                alignment: Alignment.centerLeft,
-                child: IconButton(
-                  tooltip: '添加模型',
-                  onPressed: () => addModel(manualModel.text),
-                  icon: const Icon(Icons.add_circle_outline),
-                ),
-              ),
+            ],
             if (modelError != null) ...[
               const SizedBox(height: 6),
               Align(
@@ -2684,10 +2502,6 @@ class _UpstreamDialogState extends State<UpstreamDialog> {
             });
             return;
           }
-          final savedModels = {
-            ...models,
-            if (model.trim().isNotEmpty) model.trim(),
-          }.toList();
           Navigator.pop(
             c,
             Upstream(
@@ -2695,10 +2509,17 @@ class _UpstreamDialogState extends State<UpstreamDialog> {
               name: name.text.trim(),
               baseUrl: url.text,
               apiKey: key.text,
-              models: savedModels,
+              models: models,
               selectedModel: model,
-              reasoningModels: reasoningModels,
-              reasoningConfigured: reasoningConfigured,
+              reasoningModels: {
+                for (final entry in entries.values)
+                  if (entry.enabled) entry.id,
+              },
+              reasoningConfigured: true,
+              reasoningLevels: {
+                for (final entry in entries.values)
+                  if (entry.levels != null) entry.id: entry.levels!,
+              },
               note: note.text,
               proxy: proxy,
             ),

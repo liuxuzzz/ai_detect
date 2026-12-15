@@ -169,7 +169,7 @@ HttpExchange _exchange({
 
 void main() {
   testWidgets(
-    'GPT single-mode HTML renders after reasoning and remains available in history',
+    'legacy single-mode preference uses Agent and renders HTML in history',
     (tester) async {
       await tester.binding.setSurfaceSize(const Size(1440, 1000));
       addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -182,12 +182,19 @@ void main() {
         apiKey: 'key',
         models: const ['gpt-6.2-sol'],
         selectedModel: 'gpt-6.2-sol',
+        reasoningLevels: const {
+          'gpt-6.2-sol': ['vendor-deep', 'max'],
+        },
       );
       final db = _MemoryDb(configured: true, extraUpstreams: [gpt]);
       db.settings['detection_mode'] = 'single';
+      db.settings['reasoning:gpt:gpt-6.2-sol'] = 'high';
       final service = DiagnosticsService(
         client: _TestClient((request) async {
           expect(request.url.path, '/v1/responses');
+          final payload = jsonDecode((request as http.Request).body);
+          expect(payload['tools'], isNotEmpty);
+          expect(payload['reasoning']['effort'], 'vendor-deep');
           final events = [
             {
               'type': 'response.reasoning_summary_text.delta',
@@ -231,10 +238,14 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('GPT channel'));
       await tester.pumpAndSettle();
+      expect(find.text('检测模式'), findsNothing);
+      expect(find.text('单轮流式'), findsNothing);
+      expect(find.text('自定义 (vendor-deep)'), findsOneWidget);
       await tester.tap(find.text('开始 AI 检测'));
       await tester.runAsync(() => Future<void>.delayed(Duration.zero));
       await tester.pumpAndSettle();
       expect(db.saved.single.error, isEmpty);
+      expect(db.saved.single.detectionMode, 'agent');
       expect(find.byType(HtmlPagePreview), findsOneWidget);
       expect(
         tester.widget<HtmlPagePreview>(find.byType(HtmlPagePreview)).source,
